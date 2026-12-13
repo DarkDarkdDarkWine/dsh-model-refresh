@@ -829,7 +829,7 @@ await test('probe on a provider whose key is fully rejected (429): one blockedRe
     const joined = tool.output.render({ action: 'probe' }, val).map((c) => c.text).join('\n')
     assert.match(joined, /在线探测全部被接口拒绝：HTTP 429：quota exhausted/)
     assert.doesNotMatch(joined, /未能测完/)
-    assert.doesNotMatch(joined, /与当前配置一致/)
+    assert.doesNotMatch(joined, /与当前配置一致|没有冲突/)
   } finally {
     host.cleanup()
   }
@@ -888,6 +888,106 @@ const isLosslessJson = (value) => {
   if (proto !== Object.prototype && proto !== null) return false
   return Object.values(value).every(isLosslessJson)
 }
+
+await test('probe reports only real conflicts as diffs; higher cap and extra API-accepted levels are notes', async () => {
+  const fakeFetch = async (url, init) => {
+    if (String(url).includes('models.dev')) return new Response(JSON.stringify({}), { status: 200 })
+    if (String(url).endsWith('/models')) {
+      return new Response(JSON.stringify({ data: [{ id: 'm-cap-low' }, { id: 'm-over' }] }), { status: 200 })
+    }
+    const body = JSON.parse(init.body)
+    if (body.max_tokens === 99999999) {
+      return new Response(
+        JSON.stringify({ error: { message: `range of max_tokens is [1, ${body.model === 'm-over' ? 65536 : 196608}]` } }),
+        { status: 400 },
+      )
+    }
+    if (body.reasoning_effort === '__probe__') {
+      return new Response(
+        JSON.stringify({ error: { message: "supported efforts: 'low', 'medium', 'high', 'xhigh', 'max'" } }),
+        { status: 400 },
+      )
+    }
+    if (body.reasoning_effort === 'ultra') {
+      return new Response(JSON.stringify({ error: { message: 'invalid reasoning_effort: ultra' } }), { status: 400 })
+    }
+    if (Array.isArray(body.messages?.[0]?.content)) {
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'i cannot see any image' } }] }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 })
+  }
+  const host = makeHost(
+    {
+      'custom-ai': {
+        api: 'openai-completions',
+        baseURL: 'https://api.custom.example/v1',
+        apiKeyEnv: 'CUSTOM_KEY',
+        models: [
+          {
+            id: 'm-cap-low',
+            contextWindow: 200000,
+            maxTokens: 131072,
+            input: ['text'],
+            reasoningEfforts: { minimal: 'low', low: 'low', medium: 'medium', high: 'high' },
+          },
+          {
+            id: 'm-over',
+            contextWindow: 200000,
+            maxTokens: 200000,
+            input: ['text'],
+            reasoningEfforts: { low: 'low', high: 'ultra' },
+          },
+          {
+            id: 'm-unlisted',
+            contextWindow: 200000,
+            maxTokens: 131072,
+            input: ['text'],
+            // 接口报错没有列出 minimal，但实际接受：不能算冲突
+            reasoningEfforts: { minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' },
+          },
+        ],
+      },
+    },
+    { fetchImpl: fakeFetch },
+  )
+
+  try {
+    const res = await host.call('/dsh-model-refresh/probe.json', { providers: ['custom-ai'] })
+    assert.equal(res.body.ok, true)
+    const { diffs, notes } = res.body.results[0]
+    assert.deepEqual(diffs.map((d) => `${d.id}:${d.field}`), ['m-over:maxTokens', 'm-over:reasoningEfforts'])
+    assert.equal(diffs[0].severity, 'error')
+    assert.match(diffs[1].reason, /接口实测拒绝/)
+    assert.deepEqual(diffs[1].suggestedParams, { reasoningEfforts: { low: 'low' } })
+    assert.deepEqual(notes.map((d) => `${d.id}:${d.field}`), [
+      'm-cap-low:maxTokens',
+      'm-cap-low:reasoningEfforts',
+      'm-unlisted:maxTokens',
+      'm-unlisted:reasoningEfforts',
+    ])
+    assert.equal(notes[0].suggestedParams.maxTokens, 196608)
+    assert.deepEqual(notes[1].suggestedParams.reasoningEfforts, {
+      minimal: 'low',
+      low: 'low',
+      medium: 'medium',
+      high: 'high',
+      xhigh: 'xhigh',
+      max: 'max',
+    })
+    assert.match(notes[3].reason, /没有列出当前配置的「minimal」，逐个实测接口接受/)
+    assert.equal(notes[3].suggestedParams, undefined)
+    assert.deepEqual(res.body.results[0].learned.find((item) => item.id === 'm-unlisted')?.rejectedEfforts, [])
+
+    const tool = host.tool()
+    const val = await tool.execute({ action: 'probe', provider: 'custom-ai' })
+    assert.ok(isLosslessJson(val))
+    const joined = tool.output.render({ action: 'probe' }, val).map((c) => c.text).join('\n')
+    assert.match(joined, /实测与当前配置有冲突/)
+    assert.match(joined, /仅供参考/)
+  } finally {
+    host.cleanup()
+  }
+})
 
 await test('agent tool output is lossless JSON for every action (DSH rejects undefined values and array holes)', async () => {
   const fakeFetch = async (url) => {

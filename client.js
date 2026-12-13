@@ -133,6 +133,7 @@ window.__ModuleLoader__.load({
   border-left: 3px solid var(--dsw-alias-state-warn-primary); font-size: 12px;
 }
 .dmr-diff-err { border-left-color: var(--dsw-alias-state-error-primary); }
+.dmr-diff-note { border-left-color: var(--dsw-alias-label-tertiary); color: var(--dsw-alias-label-secondary); }
 .dmr-form {
   display: flex; flex-direction: column; gap: 8px; margin-top: 6px; padding: 10px;
   border-radius: 6px; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-2);
@@ -449,6 +450,7 @@ window.__ModuleLoader__.load({
           lines.push(h("div", { key: "e", className: "dmr-err" }, "探测失败：" + String(result.error || "未知错误")));
         } else {
           const diffs = list(result.diffs);
+          const probeNotes = list(result.notes);
           const errors = list(result.errors);
           const retired = errors.filter((e) => e && e.retired === true);
           const forbidden = errors.filter((e) => e && e.forbidden === true);
@@ -463,10 +465,10 @@ window.__ModuleLoader__.load({
               result.blockedReason
                 ? `在线探测被接口拒绝：${result.blockedReason}（额度用完、Key 无效或套餐不匹配时会出现）`
                 : diffs.length > 0
-                  ? `在线探测完成（共 ${result.tested || 0} 个模型）：发现 ${diffs.length} 项与当前配置不一致。`
+                  ? `在线探测完成（共 ${result.tested || 0} 个模型）：发现 ${diffs.length} 项实测与配置冲突。`
                   : list(result.learned).length === 0
                     ? `在线探测没有得到结果（共 ${result.tested || 0} 个模型）。`
-                    : `在线探测完成（共 ${result.tested || 0} 个模型）：实测结果与当前配置一致。`,
+                    : `在线探测完成（共 ${result.tested || 0} 个模型）：实测与当前配置没有冲突${probeNotes.length > 0 ? `，另有 ${probeNotes.length} 条参考信息` : ""}。`,
             ),
           );
           for (let i = 0; i < diffs.length; i += 1) {
@@ -490,6 +492,31 @@ window.__ModuleLoader__.load({
                   : null,
               ),
             );
+          }
+          if (probeNotes.length > 0) {
+            lines.push(h("div", { key: "notes-head", className: "dmr-hint" }, "参考信息（不用改；想采用就点右侧按钮）："));
+            for (let i = 0; i < probeNotes.length; i += 1) {
+              const d = probeNotes[i];
+              lines.push(
+                h(
+                  "div",
+                  { key: "n-" + i, className: "dmr-diff-row dmr-diff-note" },
+                  h("span", null, `「${d.id}」${fieldLabel(d.field)}：${d.reason}`),
+                  d.suggestedParams
+                    ? h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "dmr-btn dmr-btn-xs",
+                          disabled,
+                          onClick: () => void onApplyDiff(d.id, d.suggestedParams),
+                        },
+                        "采用",
+                      )
+                    : null,
+                ),
+              );
+            }
           }
           if (retired.length > 0) {
             lines.push(
@@ -629,7 +656,7 @@ window.__ModuleLoader__.load({
       if (provider.bare > 0) tags.push(h("span", { key: "bare", className: "dmr-tag dmr-tag-warn" }, `${provider.bare} 个只有 id`));
       if (counts.missing > 0) tags.push(h("span", { key: "missing", className: "dmr-tag dmr-tag-warn" }, `${counts.missing} 个需手动补`));
       if (counts.fillable > 0) tags.push(h("span", { key: "fillable", className: "dmr-tag dmr-tag-add" }, `${counts.fillable} 个可以补参数`));
-      if (counts.diffs > 0) tags.push(h("span", { key: "diffs", className: "dmr-tag dmr-tag-del" }, `${counts.diffs} 项实测不一致`));
+      if (counts.diffs > 0) tags.push(h("span", { key: "diffs", className: "dmr-tag dmr-tag-del" }, `${counts.diffs} 项实测冲突`));
       if (provider.api) tags.push(h("span", { key: "api", className: "dmr-tag" }, provider.api));
       if (provider.keyConfigured === false) tags.push(h("span", { key: "key", className: "dmr-tag dmr-tag-warn" }, "未配置 Key"));
 
@@ -927,6 +954,7 @@ window.__ModuleLoader__.load({
       const fields = item.fields && typeof item.fields === "object" ? item.fields : {};
       const missing = list(item.missing);
       const diffs = list(item.diffs);
+      const probeNotes = list(item.notes);
       const chips = [];
 
       for (const def of FIELD_DEFS) {
@@ -1013,6 +1041,27 @@ window.__ModuleLoader__.load({
                         onClick: () => void onSaveModel(item.id, d.suggestedParams),
                       },
                       "采用实测值",
+                    )
+                  : null,
+              ),
+            )
+          : null,
+        probeNotes.length > 0
+          ? probeNotes.map((d, i) =>
+              h(
+                "div",
+                { key: "note-" + i, className: "dmr-diff-row dmr-diff-note" },
+                h("span", null, `${fieldLabel(d.field)}：${d.reason}`),
+                d.suggestedParams
+                  ? h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "dmr-btn dmr-btn-xs",
+                        disabled,
+                        onClick: () => void onSaveModel(item.id, d.suggestedParams),
+                      },
+                      "采用",
                     )
                   : null,
               ),

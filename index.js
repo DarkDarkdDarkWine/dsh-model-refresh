@@ -288,6 +288,24 @@ const stripId = (entry) => {
 
 const liveEfforts = (info) => (info?.reasoning === undefined ? [] : info.reasoning.efforts.map((item) => item.id))
 
+/** 配置里每个思考档位实际会发给接口的值（在线探测时逐个验证接口是否接受）。 */
+function configuredEffortWires(entry, raw, api) {
+  const efforts = entry.reasoningEfforts
+  if (efforts === false) return []
+  const explicit = isObject(efforts)
+  const catalogMap = raw?.thinkingLevelMap
+  const identity = IDENTITY_WIRE[api] ?? {}
+  const wires = []
+  for (const level of LEVELS) {
+    let wire
+    if (explicit) wire = efforts[level]
+    else if (isObject(catalogMap) && level in catalogMap) wire = catalogMap[level]
+    else wire = identity[level]
+    if (typeof wire === 'string' && wire.length > 0 && !wires.includes(wire)) wires.push(wire)
+  }
+  return wires.slice(0, 8)
+}
+
 /** 判断一个 reasoningEfforts 是否为多档位（区分 effort 型与 toggle 型）。 */
 function isMultiEffortMap(efforts) {
   if (!isObject(efforts)) return false
@@ -797,18 +815,23 @@ export function apply(ctx, config) {
     }
   }
 
-  /** 对比已配置的值与最新实测结果，给出不一致列表和一键采用建议。 */
+  /**
+   * 对比已配置的值与最新实测结果。
+   * diffs：按当前配置去用会出错的冲突（配置的最大输出高于接口上限、配置的档位接口不接受、图片能力不符）。
+   * notes：仅供参考、不用改的信息（接口上限比配置高、接口还接受更多档位）。
+   */
   function computeProbeDiffs(entry, c) {
     const probe = c.probe
     // 已下线的模型测不完整，不再拿实测值和配置比
-    if (probe === undefined || probe.retired === true || probe.forbidden === true) return []
+    if (probe === undefined || probe.retired === true || probe.forbidden === true) return { diffs: [], notes: [] }
     const diffs = []
+    const notes = []
 
-    // 1. maxTokens 上限对比
+    // 1. maxTokens 上限：配置高于上限发请求会报 400；低于上限是正常留余量，只作参考
     const cfgMax = entry.maxTokens ?? c.info?.defaultMaxTokens
     if (probe.maxTokensCap !== undefined && cfgMax !== undefined && cfgMax !== probe.maxTokensCap) {
       const over = cfgMax > probe.maxTokensCap
-      diffs.push({
+      ;(over ? diffs : notes).push({
         field: 'maxTokens',
         severity: over ? 'error' : 'info',
         configured: cfgMax,
@@ -816,7 +839,7 @@ export function apply(ctx, config) {
         suggestedParams: { maxTokens: probe.maxTokensCap },
         reason: over
           ? `配置的最大输出（${cfgMax.toLocaleString('en-US')}）高于实测上限（${probe.maxTokensCap.toLocaleString('en-US')}），发请求会报 400`
-          : `实测接口允许最大输出 ${probe.maxTokensCap.toLocaleString('en-US')}，当前配置为 ${cfgMax.toLocaleString('en-US')}（调大后留给上下文的余量会变小，不一定要改）`,
+          : `接口允许的最大输出是 ${probe.maxTokensCap.toLocaleString('en-US')}，当前配置 ${cfgMax.toLocaleString('en-US')}（留余量是正常的；调大后留给上下文的余量会变小）`,
       })
     }
 
@@ -852,15 +875,66 @@ export function apply(ctx, config) {
         const cfgEff = entry.reasoningEfforts
         const cfgKeys = cfgEff === false ? [] : isObject(cfgEff) ? Object.keys(cfgEff) : liveEfforts(c.info)
         const probedKeys = Object.keys(probedMap)
-        if (!sameSet(cfgKeys, probedKeys)) {
+        if (cfgKeys.length === 0) {
           diffs.push({
             field: 'reasoningEfforts',
             severity: 'warn',
-            configured: cfgEff ?? (cfgKeys.length > 0 ? cfgKeys : false),
+            configured: cfgEff ?? false,
             probed: probedMap,
             suggestedParams: { reasoningEfforts: probedMap },
-            reason: `接口报错允许的思考档位是 ${probedKeys.join(' / ')}，当前为 ${cfgKeys.join(' / ') || '无'}`,
+            reason: `接口支持思考档位（${probedKeys.join(' / ')}），当前配置为不思考`,
           })
+        } else if (!sameSet(cfgKeys, probedKeys)) {
+          const explicit = cfgEff !== false && isObject(cfgEff)
+          // 没写进配置的档位：宿主用内置目录的 thinkingLevelMap 发，目录里也没有就按协议发档位名
+          const identity = IDENTITY_WIRE[c.api] ?? {}
+          const catalogMap = c.raw?.thinkingLevelMap
+          const wireOf = (level) => {
+            if (explicit) return cfgEff[level]
+            if (isObject(catalogMap) && level in catalogMap) return catalogMap[level]
+            return identity[level]
+          }
+          const listed = new Set([...probedKeys, ...Object.values(probedMap)])
+          // 接口报错里列出的允许值不一定全（MiniMax 接受 minimal 但不列出）：
+          // 只有探测时逐个发过、真被接口拒绝的档位才算冲突
+          const rejectedWires = (Array.isArray(probe.rejectedEfforts) ? probe.rejectedEfforts : [])
+            .map((item) => (isObject(item) ? item.effort : item))
+          const rejectedLevels = cfgKeys.filter((level) => typeof wireOf(level) === 'string' && rejectedWires.includes(wireOf(level)))
+          const extra = probedKeys.filter((level) => !cfgKeys.includes(level))
+          if (rejectedLevels.length > 0) {
+            const kept = cfgKeys.filter((level) => !rejectedLevels.includes(level))
+            diffs.push({
+              field: 'reasoningEfforts',
+              severity: 'warn',
+              configured: cfgEff ?? cfgKeys,
+              probed: probedMap,
+              suggestedParams: {
+                reasoningEfforts: kept.length === 0
+                  ? false
+                  : Object.fromEntries(kept.map((level) => [level, wireOf(level) ?? null])),
+              },
+              reason: `当前配置的思考档位「${rejectedLevels.join(' / ')}」接口实测拒绝（接口列出的是：${probedKeys.join(' / ')}）`,
+            })
+          } else {
+            // 建议值 = 保留现有档位，只补上接口额外接受的档位
+            const parts = []
+            if (extra.length > 0) parts.push(`接口还接受更多档位：${extra.join(' / ')}`)
+            const notListed = cfgKeys.filter((level) => typeof wireOf(level) === 'string' && !listed.has(wireOf(level)))
+            if (notListed.length > 0) {
+              parts.push(`接口报错没有列出当前配置的「${notListed.join(' / ')}」${Array.isArray(probe.rejectedEfforts) ? '，逐个实测接口接受' : '（没有逐个实测，以实际能否使用为准）'}`)
+            }
+            const merged = {}
+            for (const level of cfgKeys) merged[level] = wireOf(level) ?? null
+            for (const level of extra) merged[level] = probedMap[level]
+            notes.push({
+              field: 'reasoningEfforts',
+              severity: 'info',
+              configured: cfgEff ?? cfgKeys,
+              probed: probedMap,
+              ...(extra.length > 0 ? { suggestedParams: { reasoningEfforts: merged } } : {}),
+              reason: `${parts.join('；')}（现有档位不用改）`,
+            })
+          }
         }
       }
     } else if (probe.thinking === true && entry.reasoningEfforts === false) {
@@ -874,7 +948,7 @@ export function apply(ctx, config) {
       })
     }
 
-    return diffs
+    return { diffs, notes }
   }
 
   /** 判断补完之后仍然缺、需要提醒用户手动填的字段。 */
@@ -1213,6 +1287,7 @@ export function apply(ctx, config) {
       const api = resolveTargetApi(target, raw)
       const res = await probeModel(target, entry.id, api, key, {
         want: { cap: true, efforts: true, vision: true },
+        verifyEfforts: configuredEffortWires(entry, raw, api),
         fetchImpl,
         deadline,
       })
@@ -1223,6 +1298,7 @@ export function apply(ctx, config) {
 
     const learned = []
     const diffs = []
+    const notes = []
     const errors = []
     for (let i = 0; i < target.entries.length; i += 1) {
       const entry = target.entries[i]
@@ -1234,14 +1310,20 @@ export function apply(ctx, config) {
       const summary = {}
       if (r.maxTokensCap !== undefined) summary.maxTokensCap = r.maxTokensCap
       if (Array.isArray(r.efforts)) summary.efforts = r.efforts
+      if (Array.isArray(r.rejectedEfforts)) summary.rejectedEfforts = r.rejectedEfforts
+      if (Array.isArray(r.acceptedEfforts) && r.acceptedEfforts.length > 0) summary.acceptedEfforts = r.acceptedEfforts
       if (typeof r.thinking === 'boolean') summary.thinking = r.thinking
       if (typeof r.image === 'boolean') summary.image = r.image
       if (r.visionNote) summary.visionNote = r.visionNote
       learned.push({ id: entry.id, ...summary })
 
       const c = await modelContext(target, entry, catalog, snapshot, modelsDevCache)
-      for (const diff of computeProbeDiffs(entry, c)) {
+      const compared = computeProbeDiffs(entry, c)
+      for (const diff of compared.diffs) {
         diffs.push({ id: entry.id, ...diff })
+      }
+      for (const note of compared.notes) {
+        notes.push({ id: entry.id, ...note })
       }
     }
 
@@ -1258,6 +1340,7 @@ export function apply(ctx, config) {
         : undefined,
       learned,
       diffs,
+      notes,
       errors,
     }
   }
@@ -1462,7 +1545,7 @@ export function apply(ctx, config) {
       note = `以下参数无法自动获取：${missing.map((f) => FIELD_LABELS[f] ?? f).join('、')}；请点「手动填写」补充`
     }
 
-    const diffs = computeProbeDiffs(entry, c)
+    const { diffs, notes } = computeProbeDiffs(entry, c)
 
     return {
       id: entry.id,
@@ -1474,6 +1557,7 @@ export function apply(ctx, config) {
       fillError: previewRes === null ? undefined : previewRes.error ?? previewRes.fillError,
       missing,
       diffs,
+      notes,
       retired: c.probe?.retired === true,
       forbidden: c.probe?.forbidden === true,
       probe: c.probe === undefined ? null : {
@@ -1548,6 +1632,7 @@ export function apply(ctx, config) {
             fillFrom: [],
             missing: FIELDS.filter((field) => field !== 'name' && entry[field] === undefined),
             diffs: [],
+            notes: [],
             probe: null,
             error: message(cause),
           }
@@ -1601,14 +1686,20 @@ export function apply(ctx, config) {
         lines.push(`接口提示当前 Key 或套餐无权使用（建议从列表里移除）：${quote(result.forbidden)}`)
       }
       if ((result.diffs ?? []).length > 0) {
-        lines.push('与当前配置不一致（要改就用 action=set 传对应的 params）：')
+        lines.push('实测与当前配置有冲突（按当前配置去用会出错；要改就用 action=set 传对应的 params）：')
         for (const d of result.diffs) {
           lines.push(`- 「${d.id}」${labelOf(d.field)}：${d.reason}${d.suggestedParams ? `；建议 params=${JSON.stringify(d.suggestedParams)}` : ''}`)
         }
       } else if ((result.learned ?? []).length > 0) {
-        lines.push('实测结果与当前配置一致。')
+        lines.push('实测与当前配置没有冲突。')
       } else if (!result.blockedReason) {
         lines.push('没有得到任何实测结果。')
+      }
+      if ((result.notes ?? []).length > 0) {
+        lines.push('仅供参考（不用改；想采用就用 action=set）：')
+        for (const d of result.notes) {
+          lines.push(`- 「${d.id}」${labelOf(d.field)}：${d.reason}${d.suggestedParams ? `；params=${JSON.stringify(d.suggestedParams)}` : ''}`)
+        }
       }
       if (result.blockedReason) {
         lines.push(`在线探测全部被接口拒绝：${result.blockedReason}（额度用完、Key 无效或套餐不匹配时会出现）`)
