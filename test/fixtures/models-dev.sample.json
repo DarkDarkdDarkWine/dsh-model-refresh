@@ -1,0 +1,67 @@
+{
+ "kimi-code-plan-global": {
+  "models": {
+   "k3.1-pro": {
+    "modalities": {
+     "input": [
+      "text",
+      "image",
+      "video"
+     ]
+    },
+    "limit": {
+     "context": 1048576
+    },
+    "reasoning_options": [
+     {
+      "type": "effort",
+      "values": [
+       "low",
+       "high",
+       "max"
+      ]
+     }
+    ]
+   }
+  }
+ },
+ "zai": {
+  "models": {
+   "glm-5.4": {
+    "modalities": {},
+    "limit": {
+     "context": 1000000,
+     "output": 131072
+    }
+   }
+  }
+ },
+ "minimax-cn-coding-plan": {
+  "models": {
+   "MiniMax-M4": {
+    "modalities": {
+     "input": [
+      "text",
+      "image"
+     ]
+    },
+    "limit": {
+     "context": 1000000,
+     "output": 262144
+    },
+    "reasoning_options": [
+     {
+      "type": "effort",
+      "values": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     }
+    ]
+   }
+  }
+ }
+}

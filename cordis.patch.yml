@@ -1,0 +1,4 @@
+# dsh-model-refresh 的 bundle patch：把插件挂进 profile 的 layer 栈。
+- insert:
+    - id: dsh-model-refresh
+      name: dsh-model-refresh
