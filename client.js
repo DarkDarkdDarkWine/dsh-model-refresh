@@ -6,6 +6,7 @@
  *
  * 界面端不直接访问外网，也不持有 Key；所有数据与写操作全部走宿主端
  * /dsh-model-refresh/*.json（status / refresh / fill / probe / set / restore）。
+ * prune = 清理在线实测不可用的模型（已下线 / 当前 Key 无权使用）。
  */
 window.__ModuleLoader__.load({
   id: "dsh-model-refresh",
@@ -269,6 +270,7 @@ window.__ModuleLoader__.load({
             });
           } catch (cause) {
             const label = kind === "restore" ? "恢复失败："
+              : kind === "prune" ? "清理失败："
               : kind === "fill" ? "补参数失败："
               : kind === "probe" ? "在线探测失败："
               : "刷新失败：";
@@ -315,6 +317,7 @@ window.__ModuleLoader__.load({
       const canFillAll = state.providers.some(
         (provider) => provider.counts && (provider.counts.fillable > 0 || (state.probeEnabled && provider.counts.missing > 0)),
       );
+      const unusableTotal = state.providers.reduce((sum, provider) => sum + list(provider.unusable).length, 0);
 
       return h(
         "div",
@@ -371,6 +374,20 @@ window.__ModuleLoader__.load({
               },
               busy !== null && busy.kind === "refresh" ? (busy.scope === "all" ? "全部刷新中…" : "刷新中…") : "全部刷新",
             ),
+            // 「清理不可用模型」只在有在线实测不可用的模型时出现
+            unusableTotal > 0
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "dmr-btn",
+                    disabled: busy !== null || state.loading,
+                    title: "把在线实测已下线 / 当前 Key 无权使用的模型从列表里移除（移除前逐个重新实测确认）",
+                    onClick: () => void run("prune", null),
+                  },
+                  busy !== null && busy.kind === "prune" ? (busy.scope === "all" ? "全部清理中…" : "清理中…") : `清理不可用模型（${unusableTotal}）`,
+                )
+              : null,
           ),
         ),
         transportError ? h("div", { className: "dmr-err" }, transportError) : null,
@@ -422,6 +439,7 @@ window.__ModuleLoader__.load({
                       onRefresh: () => void run("refresh", [provider.provider]),
                       onFill: () => void run("fill", [provider.provider]),
                       onProbe: () => void run("probe", [provider.provider]),
+                      onPrune: () => void run("prune", [provider.provider]),
                       onRestore: () => void run("restore", [provider.provider]),
                       onSaveModel: (modelId, params) => saveModelParams(provider.provider, modelId, params),
                     }),
@@ -431,7 +449,7 @@ window.__ModuleLoader__.load({
     }
 
     /** 一次操作的结果展示。 */
-    function Outcome({ result, disabled, onApplyDiff }) {
+    function Outcome({ result, disabled, onApplyDiff, onPrune }) {
       if (result === undefined || result === null) return null;
       const lines = [];
       const filled = list(result.filled);
@@ -523,7 +541,7 @@ window.__ModuleLoader__.load({
               h(
                 "div",
                 { key: "pr", className: "dmr-warn" },
-                "接口提示已下线或不可用：" + retired.map((e) => `「${e.id}」`).join("、") + "。建议从列表里移除。",
+                "接口提示已下线或不可用：" + retired.map((e) => `「${e.id}」`).join("、") + "。",
               ),
             );
           }
@@ -532,7 +550,21 @@ window.__ModuleLoader__.load({
               h(
                 "div",
                 { key: "pf", className: "dmr-warn" },
-                "接口提示当前 Key 或套餐无权使用：" + forbidden.map((e) => `「${e.id}」`).join("、") + "。建议从列表里移除。",
+                "接口提示当前 Key 或套餐无权使用：" + forbidden.map((e) => `「${e.id}」`).join("、") + "。",
+              ),
+            );
+          }
+          if (retired.length + forbidden.length > 0) {
+            lines.push(
+              h(
+                "div",
+                { key: "pun", className: "dmr-diff-row" },
+                h("span", { className: "dmr-hint" }, "这些模型刷新时不会再自动加回来；想从列表里移除就点右侧按钮。"),
+                h(
+                  "button",
+                  { type: "button", className: "dmr-btn dmr-btn-xs", disabled, onClick: onPrune },
+                  "清理不可用模型",
+                ),
               ),
             );
           }
@@ -545,6 +577,35 @@ window.__ModuleLoader__.load({
               ),
             );
           }
+        }
+      } else if (result.kind === "prune") {
+        const removed = list(result.removed);
+        const kept = list(result.kept);
+        const unconfirmed = list(result.unconfirmed);
+        if (result.ok !== true && removed.length === 0) {
+          lines.push(h("div", { key: "e", className: "dmr-err" }, "清理失败：" + String(result.error || "未知错误")));
+        } else {
+          lines.push(
+            h(
+              "div",
+              { key: "ok", className: removed.length > 0 ? "dmr-ok" : "dmr-hint" },
+              removed.length > 0
+                ? `已从列表移除 ${removed.length} 个不可用模型（${removed.map((item) => `「${item.id}」`).join("、")}）。`
+                : "没有需要清理的模型。",
+            ),
+          );
+          if (kept.length > 0) {
+            lines.push(h("div", { key: "kept", className: "dmr-hint" }, `重新实测已经可用、保留下来的：${kept.map((id) => `「${id}」`).join("、")}。`));
+          }
+        }
+        if (unconfirmed.length > 0) {
+          lines.push(
+            h(
+              "div",
+              { key: "unc", className: "dmr-warn" },
+              "没法确认、没有移除：" + unconfirmed.map((item) => `「${item.id}」${item.error}`).join("；") + "。",
+            ),
+          );
         }
       } else if (result.kind === "restore") {
         const restored = list(result.restored);
@@ -632,9 +693,10 @@ window.__ModuleLoader__.load({
       return lines.length === 0 ? null : h("div", { className: "dmr-outcome" }, lines);
     }
 
-    function ProviderCard({ provider, result, busy, disabled, probeEnabled, onRefresh, onFill, onProbe, onRestore, onSaveModel }) {
+    function ProviderCard({ provider, result, busy, disabled, probeEnabled, onRefresh, onFill, onProbe, onPrune, onRestore, onSaveModel }) {
       const models = list(provider.models);
       const counts = provider.counts || { fillable: 0, missing: 0, unpinnable: 0, error: 0, diffs: 0 };
+      const unusable = list(provider.unusable);
       const entries = typeof provider.entries === "number" ? provider.entries : models.length;
       const restorable = list(provider.restorable);
       const savedAt = provider.snapshot && provider.snapshot.savedAt ? formatTime(provider.snapshot.savedAt) : "";
@@ -643,6 +705,8 @@ window.__ModuleLoader__.load({
         || list(item.missing).length > 0
         || list(item.diffs).length > 0
         || list(item.fill).length > 0
+        || item.retired === true
+        || item.forbidden === true
         || item.bare === true;
       const attention = models.filter(needsAttention);
       const settled = models.filter((item) => !needsAttention(item));
@@ -657,6 +721,7 @@ window.__ModuleLoader__.load({
       if (counts.missing > 0) tags.push(h("span", { key: "missing", className: "dmr-tag dmr-tag-warn" }, `${counts.missing} 个需手动补`));
       if (counts.fillable > 0) tags.push(h("span", { key: "fillable", className: "dmr-tag dmr-tag-add" }, `${counts.fillable} 个可以补参数`));
       if (counts.diffs > 0) tags.push(h("span", { key: "diffs", className: "dmr-tag dmr-tag-del" }, `${counts.diffs} 项实测冲突`));
+      if (unusable.length > 0) tags.push(h("span", { key: "unusable", className: "dmr-tag dmr-tag-del" }, `${unusable.length} 个不可用`));
       if (provider.api) tags.push(h("span", { key: "api", className: "dmr-tag" }, provider.api));
       if (provider.keyConfigured === false) tags.push(h("span", { key: "key", className: "dmr-tag dmr-tag-warn" }, "未配置 Key"));
 
@@ -668,9 +733,22 @@ window.__ModuleLoader__.load({
           { className: "dmr-row" },
           h("div", { className: "dmr-name" }, provider.provider),
           h(
-            "div",
-            { className: "dmr-actions" },
-            restorable.length > 0
+          "div",
+          { className: "dmr-actions" },
+          unusable.length > 0
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: "dmr-btn",
+                  disabled,
+                  title: `把在线实测不可用的 ${unusable.length} 个模型从列表里移除（${unusable.join("、")}）；移除前逐个重新实测确认`,
+                  onClick: onPrune,
+                },
+                label("prune", "清理中…") || "清理不可用模型",
+              )
+            : null,
+          restorable.length > 0
               ? h(
                   "button",
                   {
@@ -714,7 +792,7 @@ window.__ModuleLoader__.load({
         ),
         provider.baseURL ? h("div", { className: "dmr-meta" }, provider.baseURL) : null,
         h("div", { className: "dmr-tags" }, tags),
-        h(Outcome, { result, disabled, onApplyDiff: onSaveModel }),
+        h(Outcome, { result, disabled, onApplyDiff: onSaveModel, onPrune }),
         models.length === 0
           ? null
           : h(

@@ -717,6 +717,104 @@ await test('probe on a retired model and a plan-locked model: flagged, no diffs,
   }
 })
 
+await test('refresh skips flagged models (retired / forbidden); prune re-checks, removes only still-blocked ones, keeps recovered ones', async () => {
+  const recovered = new Set()
+  const chatCalls = []
+  const fakeFetch = async (url, init) => {
+    if (String(url).includes('models.dev')) return new Response(JSON.stringify({}), { status: 200 })
+    if (String(url).endsWith('/models')) {
+      return new Response(JSON.stringify({ data: [{ id: 'alive' }, { id: 'old-model' }, { id: 'back-model' }, { id: 'vip-model' }] }), { status: 200 })
+    }
+    if (String(url).endsWith('/chat/completions')) {
+      const body = JSON.parse(init.body)
+      chatCalls.push(body.model)
+      if (body.model === 'vip-model' && !recovered.has('vip-model')) {
+        return new Response(JSON.stringify({ error: { message: 'Your current subscription does not have access to vip-model.' } }), { status: 403 })
+      }
+      if ((body.model === 'old-model' || body.model === 'back-model') && !recovered.has(body.model)) {
+        return new Response(JSON.stringify({ error: { message: `The model "${body.model}" is no longer available. (2069)` } }), { status: 404 })
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'ok' } }], usage: { completion_tokens: 1 } }), { status: 200 })
+    }
+    throw new Error(`unexpected request ${url}`)
+  }
+  const host = makeHost(
+    { 'custom-ai': { api: 'openai-completions', baseURL: 'https://api.custom.example/v1', apiKeyEnv: 'CUSTOM_KEY', models: [{ id: 'alive' }] } },
+    { fetchImpl: fakeFetch, remote: { 'custom-ai': ['alive', 'old-model', 'back-model', 'vip-model'] } },
+  )
+  try {
+    const ids = () => host.entries('custom-ai').map((entry) => (typeof entry === 'string' ? entry : entry.id)).sort()
+    // A. 第一次刷新：四个模型都进列表
+    const first = await host.call('/dsh-model-refresh/refresh.json', { providers: ['custom-ai'] })
+    assert.equal(first.body.ok, true)
+    assert.deepEqual(ids(), ['alive', 'back-model', 'old-model', 'vip-model'])
+    // B. 显式探测：记下「已下线」和「无权使用」
+    const probe = await host.call('/dsh-model-refresh/probe.json', { providers: ['custom-ai'] })
+    assert.equal(probe.body.ok, true)
+    assert.deepEqual(probe.body.results[0].retired.sort(), ['back-model', 'old-model'])
+    assert.deepEqual(probe.body.results[0].forbidden, ['vip-model'])
+    const st1 = await host.call('/dsh-model-refresh/status.json')
+    assert.deepEqual(st1.body.providers[0].unusable.sort(), ['back-model', 'old-model', 'vip-model'])
+    assert.equal(st1.body.providers[0].counts.unusable, 3)
+    // C. 再刷新：列表里已被标记的模型原样留着并照实报告，不再对它们发请求
+    chatCalls.length = 0
+    const second = await host.call('/dsh-model-refresh/refresh.json', { providers: ['custom-ai'] })
+    assert.equal(second.body.ok, true)
+    assert.deepEqual(second.body.results[0].skipped, [])
+    const unusable = second.body.results[0].unusable
+    assert.deepEqual(unusable.map((item) => item.id).sort(), ['back-model', 'old-model', 'vip-model'])
+    assert.ok(unusable.every((item) => /下线|无权使用/.test(item.reason)), JSON.stringify(unusable))
+    assert.deepEqual(chatCalls.filter((id) => id !== 'alive'), [], '被标记的模型刷新时不应再发请求')
+    assert.deepEqual(ids(), ['alive', 'back-model', 'old-model', 'vip-model'])
+    // D. back-model 恢复可用；prune 重新实测后只移除仍不可用的两个
+    recovered.add('back-model')
+    const pruned = await host.call('/dsh-model-refresh/prune.json', { providers: ['custom-ai'] })
+    assert.equal(pruned.body.ok, true)
+    const removed = pruned.body.results[0].removed
+    assert.deepEqual(removed.map((item) => item.id).sort(), ['old-model', 'vip-model'])
+    assert.match(removed.find((item) => item.id === 'vip-model').reason, /无权使用/)
+    assert.match(removed.find((item) => item.id === 'old-model').reason, /下线/)
+    assert.deepEqual(pruned.body.results[0].kept, ['back-model'])
+    assert.deepEqual(pruned.body.results[0].unconfirmed, [])
+    assert.deepEqual(ids(), ['alive', 'back-model'])
+    const st2 = await host.call('/dsh-model-refresh/status.json')
+    assert.deepEqual(st2.body.providers[0].unusable, [])
+    // E. 之后刷新：old-model / vip-model 仍在接口列表里，但标记是一天内的，不再自动加回来
+    const third = await host.call('/dsh-model-refresh/refresh.json', { providers: ['custom-ai'] })
+    assert.equal(third.body.ok, true)
+    assert.deepEqual(third.body.results[0].skipped.map((item) => item.id).sort(), ['old-model', 'vip-model'])
+    assert.deepEqual(ids(), ['alive', 'back-model'])
+    // F. 工具输出
+    const text = host.tool().output.render({ action: 'prune' }, pruned.body).map((part) => part.text).join('\n')
+    assert.match(text, /old-model/)
+    assert.match(text, /back-model/)
+    assert.doesNotMatch(text, /undefined|NaN/)
+  } finally {
+    host.cleanup()
+  }
+})
+
+await test('prune keeps everything when the endpoint rejects the key as a whole (cannot confirm)', async () => {
+  const fakeFetch = async (url) => {
+    if (String(url).includes('models.dev')) return new Response(JSON.stringify({}), { status: 200 })
+    if (String(url).endsWith('/models')) return new Response(JSON.stringify({ data: [{ id: 'm1' }] }), { status: 200 })
+    return new Response(JSON.stringify({ error: { message: 'Insufficient balance / quota exhausted' } }), { status: 429 })
+  }
+  const host = makeHost(
+    { 'custom-ai': { api: 'openai-completions', baseURL: 'https://api.custom.example/v1', apiKeyEnv: 'CUSTOM_KEY', models: [{ id: 'm1' }] } },
+    { fetchImpl: fakeFetch },
+  )
+  try {
+    await host.call('/dsh-model-refresh/probe.json', { providers: ['custom-ai'] })
+    const pruned = await host.call('/dsh-model-refresh/prune.json', { providers: ['custom-ai'] })
+    assert.equal(pruned.body.ok, true)
+    assert.deepEqual(pruned.body.results[0].removed, [])
+    assert.deepEqual(host.entries('custom-ai').map((entry) => (typeof entry === 'string' ? entry : entry.id)), ['m1'])
+  } finally {
+    host.cleanup()
+  }
+})
+
 await test('set.json rolls back automatically when DSH rejects the modified model', async () => {
   const host = makeHost(
     {
@@ -1016,6 +1114,7 @@ await test('agent tool output is lossless JSON for every action (DSH rejects und
       preview: await tool.execute({ action: 'preview', provider: 'custom-ai' }),
       fill: await tool.execute({ action: 'fill', provider: 'custom-ai' }),
       probe: await tool.execute({ action: 'probe', provider: 'custom-ai' }),
+      prune: await tool.execute({ action: 'prune', provider: 'custom-ai' }),
       refresh: await tool.execute({ action: 'refresh', provider: 'custom-ai' }),
       set: await tool.execute({
         action: 'set',

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Model list refresh",
-    "description": "Re-fetch the model list of every configured provider from its own /models endpoint and replace the models stored in DSH (with a restorable snapshot). Automatically fills missing parameters from snapshots, endpoint metadata, built-in specs, DSH's own catalog, models.dev, cross-provider catalogs, and live probing (max output cap, thinking effort levels, multi-color PNG vision test). Any remaining gaps are clearly flagged for inline manual editing, and live probe diffs can be applied in one click. Open Settings → Model list refresh, or ask the agent to run model_list_refresh."
+    "description": "Re-fetch the model list of every configured provider from its own /models endpoint and replace the models stored in DSH (with a restorable snapshot). Automatically fills missing parameters from snapshots, endpoint metadata, built-in specs, DSH's own catalog, models.dev, cross-provider catalogs, and live probing (max output cap, thinking effort levels, multi-color PNG vision test). Any remaining gaps are clearly flagged for inline manual editing, and live probe diffs can be applied in one click. Models found retired or unavailable on the current key can be pruned in one click (`prune`). Open Settings → Model list refresh, or ask the agent to run model_list_refresh."
   },
   "settings": {
     "title": "Model list refresh",
@@ -9,6 +9,7 @@
     "refresh": "Refresh",
     "fill": "Fill parameters",
     "probe": "Live probe",
+    "prune": "Prune unusable models",
     "restore": "Restore parameters",
     "edit": "Fill manually"
   }

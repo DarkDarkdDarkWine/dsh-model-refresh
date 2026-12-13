@@ -23,8 +23,9 @@
  *   POST /dsh-model-refresh/probe.json     { providers?: string[] } 显式在线探测全部模型并对比配置差异
  *   POST /dsh-model-refresh/set.json       { provider, id, params } 手动补/改单个模型的参数
  *   POST /dsh-model-refresh/restore.json   { provider: string }     用快照恢复模型参数
+ *   POST /dsh-model-refresh/prune.json     { providers?: string[] } 移除在线实测已下线 / 无权使用的模型（移除前逐个重新实测确认）
  *
- * Agent 工具 model_list_refresh（action: refresh | preview | status | fill | probe | set | restore）。
+ * Agent 工具 model_list_refresh（action: refresh | preview | status | fill | probe | set | restore | prune）。
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -398,6 +399,67 @@ export function apply(ctx, config) {
     const key = probeKey(provider, id)
     probeCache[key] = mergeProbeRecord(probeCache[key], result)
     saveProbeCache(homeDir(), probeCache)
+  }
+
+  /** 在线实测判定「不可用」：retired = 接口提示已下线；forbidden = 当前 Key 或套餐无权使用。 */
+  function blockedWhy(provider, id) {
+    const record = probeOf(provider, id)
+    if (record?.retired === true) return 'retired'
+    if (record?.forbidden === true) return 'forbidden'
+    return undefined
+  }
+  const blockedLabel = (why) => (why === 'forbidden' ? '当前 Key 或套餐无权使用' : why === 'retired' ? '接口提示已下线' : undefined)
+
+  /** 不可用的标记超过这个时长，就要先重新实测再作数（套餐升级、模型恢复后能自动加回来）。 */
+  const BLOCKED_RECHECK_MS = 24 * 60 * 60 * 1000
+  function blockedIsFresh(provider, id) {
+    const record = probeOf(provider, id)
+    return typeof record?.probedAt === 'string' && Date.now() - Date.parse(record.probedAt) < BLOCKED_RECHECK_MS
+  }
+
+  /**
+   * 重新实测一批被标记为不可用的模型（每个一次轻量请求）。
+   * 返回 { still: Map(id → 'retired' | 'forbidden'), errors: Map(id → 没法确认的原因) }；
+   * 接口已经不再拒绝的，顺手清掉缓存里的旧标记。
+   */
+  async function recheckBlocked(target, apiKey, ids) {
+    const still = new Map()
+    const errors = new Map()
+    if (ids.length === 0) return { still, errors }
+    const catalog = await builtinCatalog(target)
+    const tasks = ids.map((id) => async (deadline) => {
+      const raws = catalogFileOf(target.provider)?.get(id)
+      const api = resolveTargetApi(target, raws === undefined ? undefined : raws[0])
+      const fresh = await probeModel(target, id, api, apiKey, {
+        want: { cap: true, efforts: false, vision: false },
+        fetchImpl,
+        deadline,
+      })
+      return { id, fresh }
+    })
+    let dirty = false
+    for (const { id, fresh } of await runProbeBatch(tasks, 3)) {
+      const why = fresh.retired === true ? 'retired' : fresh.forbidden === true ? 'forbidden' : undefined
+      if (why !== undefined) {
+        still.set(id, why)
+        if (hasProbeSignal(fresh)) recordProbe(target.provider, id, fresh)
+        continue
+      }
+      // 接口整体被拒（额度用完等）或没拿到答复：没法确认，保留原来的标记
+      if (fresh.ok === false || (fresh.errors ?? []).length > 0) {
+        errors.set(id, fresh.errors?.[0] ?? fresh.error ?? '没有拿到接口的答复')
+        continue
+      }
+      const record = probeCache[probeKey(target.provider, id)]
+      if (record !== undefined) {
+        record.retired = undefined
+        record.forbidden = undefined
+        dirty = true
+      }
+      if (hasProbeSignal(fresh)) recordProbe(target.provider, id, fresh)
+    }
+    if (dirty) saveProbeCache(homeDir(), probeCache)
+    return { still, errors }
   }
 
   // ---- 宿主服务与目标 provider ---------------------------------------------
@@ -1173,9 +1235,23 @@ export function apply(ctx, config) {
     ])
     const modelsDevCache = modelsDevEnabled ? readModelsDevCache(homeDir()) : null
 
-    const ids = found.ids.filter((id) => !exclude.some((re) => re.test(id)))
     const previous = new Map(target.entries.map((entry) => [entry.id, entry]))
     const before = target.entries.map((entry) => entry.id)
+    // 在线实测已下线 / 当前 Key 无权使用的模型不自动加进列表（已经在列表里的不动，交给「清理不可用模型」）；
+    // 标记超过一天的先重新实测一次，接口不再拒绝了就照常加回来
+    const listed = found.ids.filter((id) => !exclude.some((re) => re.test(id)))
+    const flaggedNew = listed.filter((id) => !before.includes(id) && blockedWhy(provider, id) !== undefined)
+    const skip = new Set(flaggedNew.filter((id) => dry || blockedIsFresh(provider, id)))
+    let recheckNote
+    if (skip.size < flaggedNew.length && target.baseURL !== undefined && fetchImpl !== undefined) {
+      const stale = flaggedNew.filter((id) => !skip.has(id))
+      const again = await recheckBlocked(target, key, stale)
+      for (const id of again.still.keys()) skip.add(id)
+      for (const id of again.errors.keys()) skip.add(id)
+      const first = again.errors.values().next()
+      if (!first.done) recheckNote = `重新实测没有成功（${first.value}），这些模型暂时也没有加回来。`
+    }
+    const ids = listed.filter((id) => !skip.has(id))
     const kept = ids.map((id) => (previous.has(id) ? { ...previous.get(id), id } : { id }))
     let planned
     try {
@@ -1200,6 +1276,12 @@ export function apply(ctx, config) {
       after: ids,
       added: ids.filter((id) => !before.includes(id)),
       removed: before.filter((id) => !ids.includes(id)),
+      skipped: [...skip].map((id) => ({ id, reason: blockedLabel(blockedWhy(provider, id)) ?? '在线实测不可用' })),
+      skippedNote: recheckNote,
+      // 仍在列表里、但在线实测已下线 / 无权使用的模型：可以用 prune 清掉
+      unusable: ids
+        .filter((id) => before.includes(id) && blockedWhy(provider, id) !== undefined)
+        .map((id) => ({ id, reason: blockedLabel(blockedWhy(provider, id)) })),
       bare: kept.filter((entry) => !hasParams(entry)).map((entry) => entry.id),
       keptParams: entries.filter(hasParams).map((entry) => entry.id),
       noParams: entries.filter((entry) => !hasParams(entry)).map((entry) => entry.id),
@@ -1440,6 +1522,55 @@ export function apply(ctx, config) {
     return committed.ok ? { ...result, ok: true } : { ...result, ok: false, error: committed.error }
   }
 
+  /**
+   * 清理不可用模型：把在线实测已下线 / 当前 Key 无权使用的模型从配置里移除（先存快照）。
+   * 移除前逐个重新实测确认；接口整体被拒（额度用完、网络不通）时没法确认，就不移除。
+   */
+  async function pruneOne(provider) {
+    let target
+    try {
+      target = targetOrFail(provider)
+    } catch (cause) {
+      return { kind: 'prune', provider, ok: false, error: message(cause) }
+    }
+    const flagged = target.entries.filter((entry) => blockedWhy(provider, entry.id) !== undefined)
+    const result = { kind: 'prune', provider, removed: [], kept: [], unconfirmed: [] }
+    if (flagged.length === 0) return { ...result, ok: true }
+    if (target.baseURL === undefined || fetchImpl === undefined) {
+      return { ...result, ok: false, error: '没法重新实测（没有 baseURL，或当前环境不支持 fetch），没有移除任何模型' }
+    }
+    const again = await recheckBlocked(target, await resolveKey(target), flagged.map((entry) => entry.id))
+    const remove = again.still
+    result.removed = flagged.filter((entry) => remove.has(entry.id)).map((entry) => ({ id: entry.id, reason: blockedLabel(remove.get(entry.id)) }))
+    result.unconfirmed = [...again.errors].map(([id, error]) => ({ id, error }))
+    result.kept = flagged.filter((entry) => !remove.has(entry.id) && !again.errors.has(entry.id)).map((entry) => entry.id)
+    if (remove.size === 0) {
+      return result.unconfirmed.length === 0
+        ? { ...result, ok: true }
+        : {
+            ...result,
+            ok: false,
+            error: `没法确认这些模型现在是否可用，没有移除：${result.unconfirmed.map((item) => `「${item.id}」${item.error}`).join('；')}`,
+          }
+    }
+    // 剩下的模型里原本就被 DSH 拒绝的，不算这次移除的账
+    const catalog = await builtinCatalog(target)
+    const snapshot = snapshotOf(provider)
+    const entries = target.entries.filter((entry) => !remove.has(entry.id))
+    const states = new Map()
+    for (const entry of entries) {
+      let infoError
+      try {
+        infoError = (await modelContext(target, entry, catalog, snapshot, null)).infoError
+      } catch {
+        infoError = undefined
+      }
+      states.set(entry.id, { infoError })
+    }
+    const committed = await commit(target, entries, new Map(), states)
+    return committed.ok ? { ...result, ok: true } : { ...result, ok: false, error: committed.error }
+  }
+
   // ---- 队列化执行 -----------------------------------------------------------
 
   let inflight = null
@@ -1496,6 +1627,7 @@ export function apply(ctx, config) {
   const fill = (only) => run(fillOne, only, 'fill')
   const probe = (only) => run(probeOne, only, 'probe')
   const restore = (only) => run(restoreOne, only, 'restore')
+  const prune = (only) => run(pruneOne, only, 'prune')
   const setModel = (provider, id, params) => runSerial(() => setOne(provider, id, params), 'set')
 
   // ---- 状态（只读本地缓存，绝不联网） ----------------------------------------
@@ -1609,6 +1741,8 @@ export function apply(ctx, config) {
         sources: {},
         models: [],
         counts: { fillable: 0, missing: 0, unpinnable: 0, error: 0, diffs: 0 },
+        // 在线实测已下线 / 当前 Key 无权使用的模型：界面据此给「清理不可用模型」按钮
+        unusable: [],
         snapshot: snapshot === null ? null : { savedAt: snapshot.savedAt, models: snapshot.models.length },
         restorable: restorableIds(target.entries, snapshot),
       }
@@ -1645,6 +1779,8 @@ export function apply(ctx, config) {
         if ((item.diffs ?? []).length > 0) row.counts.diffs += item.diffs.length
         row.models.push(item)
       }
+      row.unusable = row.models.filter((item) => item.retired === true || item.forbidden === true).map((item) => item.id)
+      row.counts.unusable = row.unusable.length
       providers.push(row)
     }
     return {
@@ -1722,6 +1858,28 @@ export function apply(ctx, config) {
         if ((result.removed ?? []).length > 0) lines.push(`移除 ${result.removed.length} 个：${quote(result.removed)}`)
       }
       lines.push(`现在共 ${(result.after ?? []).length} 个模型。`)
+      if ((result.skipped ?? []).length > 0) {
+        lines.push(
+          `接口列表里还有、但没有加进来的（在线实测不可用）${result.skipped.length} 个：${quote(result.skipped.map((item) => item.id))}${result.skippedNote ? `。${result.skippedNote}` : ''}`,
+        )
+      }
+      if ((result.unusable ?? []).length > 0) {
+        lines.push(`列表里有 ${result.unusable.length} 个模型在线实测不可用，可以用 action=prune 清掉：${quote(result.unusable.map((item) => item.id))}`)
+      }
+    }
+    if (result.kind === 'prune') {
+      const removed = result.removed ?? []
+      if (removed.length === 0) lines.push('没有需要清理的模型。')
+      else {
+        lines.push(
+          `已移除 ${removed.length} 个不可用模型：${removed.map((item) => `「${item.id}」（${item.reason === 'retired' ? '接口提示已下线' : '当前 Key 或套餐无权使用'}）`).join('、')}`,
+        )
+      }
+      if ((result.kept ?? []).length > 0) lines.push(`重新实测已经可用、保留下来的：${quote(result.kept)}`)
+      if ((result.unconfirmed ?? []).length > 0) {
+        lines.push(`没法确认、没有移除的：${result.unconfirmed.map((item) => `「${item.id}」${item.error}`).join('；')}`)
+      }
+      return lines.join('\n')
     }
     const filled = result.filled ?? result.willFill ?? []
     if (filled.length > 0) lines.push(`${result.kind === 'preview' ? '刷新时会补参数' : '已补参数'}：${formatFilled(filled)}`)
@@ -1740,6 +1898,10 @@ export function apply(ctx, config) {
     for (const row of payload.providers ?? []) {
       lines.push(`## ${row.provider}`)
       lines.push(`- 接口 ${row.baseURL ?? '未配置'}；密钥${row.keyConfigured ? '已配置' : '未配置'}；${row.entries} 个模型，其中只有 id 的 ${row.bare} 个`)
+      const unusable = (row.models ?? []).filter((item) => item.retired === true || item.forbidden === true)
+      if (unusable.length > 0) {
+        lines.push(`- 在线实测不可用，可以用 action=prune 清掉：${unusable.map((item) => `「${item.id}」`).join('、')}`)
+      }
       for (const item of row.models ?? []) {
         const parts = []
         if (item.error !== undefined) parts.push(`DSH 不认这个模型：${item.error}`)
@@ -1791,21 +1953,22 @@ export function apply(ctx, config) {
       tools.register({
         name: 'model_list_refresh',
         description:
-          '管理 DSH 的模型列表和模型参数，七个动作：'
+          '管理 DSH 的模型列表和模型参数，八个动作：'
           + 'action=preview：只拉取接口、报告新增/移除与将补参数，不写配置。'
           + 'action=refresh：重新拉取模型列表，整体替换配置里的 models，并从多来源+在线探测自动补齐参数。'
           + 'action=status：只读不联网。报告每个模型的参数来源、仍需手动补的字段、以及实测与配置的差异。'
           + 'action=fill：不改列表成员，按多来源（参数快照、接口元数据、规格表、DSH 内置目录、models.dev、其他厂商目录、在线探测）尽量补齐缺失参数，补不上的会明确列出。'
           + 'action=probe：显式对 provider 全部模型做在线探测（最大输出上限、思考档位枚举、双色纯色图多模态认图），对比并报告与当前配置不一致之处。'
           + 'action=set：手动补或修改单个模型的参数（需传 provider、model、params），校验并让 DSH 核对，失败自动回滚。'
-          + 'action=restore：用参数快照给模型补回参数，不改列表成员。',
+          + 'action=restore：用参数快照给模型补回参数，不改列表成员。'
+          + 'action=prune：把在线实测已下线 / 当前 Key 无权使用的模型从配置里移除（移除前逐个重新实测确认，接口整体被拒时不移除）。',
         parameters: {
           type: 'object',
           properties: {
             action: {
               type: 'string',
-              enum: ['refresh', 'preview', 'status', 'fill', 'probe', 'set', 'restore'],
-              description: 'refresh（默认）、preview、status、fill、probe、set 或 restore。',
+              enum: ['refresh', 'preview', 'status', 'fill', 'probe', 'set', 'restore', 'prune'],
+              description: 'refresh（默认）、preview、status、fill、probe、set、restore 或 prune。',
             },
             provider: {
               type: 'string',
@@ -1853,8 +2016,10 @@ export function apply(ctx, config) {
             value = await fill(only)
           } else if (action === 'probe') {
             value = await probe(only)
+          } else if (action === 'prune') {
+            value = await prune(only)
           } else {
-            throw new Error(`不认识的 action「${action}」：只支持 refresh、preview、status、fill、probe、set、restore`)
+            throw new Error(`不认识的 action「${action}」：只支持 refresh、preview、status、fill、probe、set、restore、prune`)
           }
           return toLossless(value)
         },
@@ -1900,6 +2065,7 @@ export function apply(ctx, config) {
       if (kind === 'preview') return await preview(only)
       if (kind === 'fill') return await fill(only)
       if (kind === 'probe') return await probe(only)
+      if (kind === 'prune') return await prune(only)
       return await refresh(only)
     })()
       .then((payload) => sendJson(res, payload, payload?.ok === false && kind === 'set' ? 400 : 200))
@@ -1913,6 +2079,7 @@ export function apply(ctx, config) {
   ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: `${BASE}/probe.json`, handler: handlePost('probe') }), 'dsh-model-refresh: probe')
   ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: `${BASE}/set.json`, handler: handlePost('set') }), 'dsh-model-refresh: set')
   ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: `${BASE}/restore.json`, handler: handlePost('restore') }), 'dsh-model-refresh: restore')
+  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: `${BASE}/prune.json`, handler: handlePost('prune') }), 'dsh-model-refresh: prune')
 
   registerTool()
 }
