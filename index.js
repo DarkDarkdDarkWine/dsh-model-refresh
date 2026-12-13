@@ -1673,6 +1673,24 @@ export function apply(ctx, config) {
     return value.error !== undefined ? `失败：${value.error}` : JSON.stringify(value)
   }
 
+  // 宿主校验工具的返回值必须是「无损 JSON」：任何地方出现 undefined（对象的值或数组的元素）、
+  // 非有限数或 -0，整份结果都会被拒收。返回前先清理：值是 undefined 的键丢掉，数组里的 undefined 变成 null。
+  function toLossless(value) {
+    if (value === null) return null
+    if (typeof value === 'boolean' || typeof value === 'string') return value
+    if (typeof value === 'number') return Number.isFinite(value) && !Object.is(value, -0) ? value : null
+    if (Array.isArray(value)) return Array.from(value, (item) => toLossless(item) ?? null)
+    if (typeof value === 'object') {
+      const out = {}
+      for (const key of Object.keys(value)) {
+        const item = toLossless(value[key])
+        if (item !== undefined) out[key] = item
+      }
+      return out
+    }
+    return undefined
+  }
+
   let toolRegistered = false
   function registerTool() {
     if (toolRegistered) return
@@ -1725,22 +1743,29 @@ export function apply(ctx, config) {
             ? [args.provider]
             : null
           const action = isObject(args) && typeof args.action === 'string' ? args.action : 'refresh'
-          if (action === 'refresh') return await refresh(only)
-          if (action === 'preview') return await preview(only)
-          if (action === 'status') return await statusPayload()
-          if (action === 'fill') return await fill(only)
-          if (action === 'probe') return await probe(only)
+          let value
           if (action === 'set') {
             if (only === null || typeof args?.model !== 'string' || !isObject(args?.params)) {
               throw new Error('set 需要同时提供 provider、model 和 params')
             }
-            return await setModel(only[0], args.model, args.params)
-          }
-          if (action === 'restore') {
+            value = await setModel(only[0], args.model, args.params)
+          } else if (action === 'restore') {
             if (only === null) throw new Error('restore 需要用 provider 指定一家')
-            return await restore(only)
+            value = await restore(only)
+          } else if (action === 'refresh') {
+            value = await refresh(only)
+          } else if (action === 'preview') {
+            value = await preview(only)
+          } else if (action === 'status') {
+            value = await statusPayload()
+          } else if (action === 'fill') {
+            value = await fill(only)
+          } else if (action === 'probe') {
+            value = await probe(only)
+          } else {
+            throw new Error(`不认识的 action「${action}」：只支持 refresh、preview、status、fill、probe、set、restore`)
           }
-          throw new Error(`不认识的 action「${action}」：只支持 refresh、preview、status、fill、probe、set、restore`)
+          return toLossless(value)
         },
       })
       toolRegistered = true

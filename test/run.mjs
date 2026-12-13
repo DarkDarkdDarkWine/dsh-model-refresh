@@ -874,6 +874,71 @@ await test('agent tool model_list_refresh handles status/set/unknown action and 
   }
 })
 
+// 与 DSH 的 dsh-util-values walkJsonValue 同一套规则：undefined（对象的值或数组的元素）、非有限数、-0、
+// 非普通对象（类实例、数组上的多余属性）都会让工具输出被整份拒收。
+const isLosslessJson = (value) => {
+  if (value === null) return true
+  if (typeof value === 'boolean' || typeof value === 'string') return true
+  if (typeof value === 'number') return Number.isFinite(value) && !Object.is(value, -0)
+  if (typeof value !== 'object') return false
+  if (Array.isArray(value)) {
+    return Reflect.ownKeys(value).length === value.length + 1 && value.every(isLosslessJson)
+  }
+  const proto = Object.getPrototypeOf(value)
+  if (proto !== Object.prototype && proto !== null) return false
+  return Object.values(value).every(isLosslessJson)
+}
+
+await test('agent tool output is lossless JSON for every action (DSH rejects undefined values and array holes)', async () => {
+  const fakeFetch = async (url) => {
+    if (String(url).includes('models.dev')) return new Response(JSON.stringify({}), { status: 200 })
+    if (String(url).endsWith('/models')) {
+      return new Response(JSON.stringify({ data: [{ id: 'm1' }] }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ error: { message: 'unsupported' } }), { status: 400 })
+  }
+  const host = makeHost(
+    {
+      'custom-ai': {
+        api: 'openai-completions',
+        baseURL: 'https://api.custom.example/v1',
+        apiKeyEnv: 'CUSTOM_KEY',
+        models: [{ id: 'm1' }, 'glm-5.3'],
+      },
+    },
+    { fetchImpl: fakeFetch, remote: { 'custom-ai': ['m1', 'm2'] } },
+  )
+
+  try {
+    const tool = host.tool()
+    const outputs = {
+      status: await tool.execute({ action: 'status' }),
+      preview: await tool.execute({ action: 'preview', provider: 'custom-ai' }),
+      fill: await tool.execute({ action: 'fill', provider: 'custom-ai' }),
+      probe: await tool.execute({ action: 'probe', provider: 'custom-ai' }),
+      refresh: await tool.execute({ action: 'refresh', provider: 'custom-ai' }),
+      set: await tool.execute({
+        action: 'set',
+        provider: 'custom-ai',
+        model: 'm1',
+        params: { contextWindow: 128000 },
+      }),
+      restore: await tool.execute({ action: 'restore', provider: 'custom-ai' }),
+    }
+    for (const [action, value] of Object.entries(outputs)) {
+      assert.ok(isLosslessJson(value), `action=${action} 的输出不是无损 JSON`)
+    }
+    // 渲染拿到的也是清理后的值，文案不依赖被丢掉的 undefined 键。
+    for (const [action, value] of Object.entries(outputs)) {
+      const text = tool.output.render({ action }, value).map((part) => part.text).join('\n')
+      assert.ok(text.length > 0, `action=${action} 渲染为空`)
+      assert.doesNotMatch(text, /undefined|NaN/)
+    }
+  } finally {
+    host.cleanup()
+  }
+})
+
 await test('fill clamps static maxTokens to smaller probed maxTokensCap and never writes reasoningEfforts=false from quiet probe', async () => {
   const fakeFetch = async (url, init) => {
     if (String(url).includes('models.dev')) {

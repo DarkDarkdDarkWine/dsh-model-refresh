@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-refresh",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "DeepSeek Harness plugin: refresh the model list of every configured provider from its own /models endpoint, auto-fill model parameters from multiple sources plus live probing (max output cap, thinking efforts, multimodal vision), and provide manual editing for any remaining gaps.",
   "type": "module",
   "main": "./index.js",
